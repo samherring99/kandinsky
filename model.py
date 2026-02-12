@@ -1,399 +1,578 @@
-import json
-import random
-from pathlib import Path
-from typing import List, Dict, Tuple
+"""
+Kandinsky Multimodal Transformer
+================================
+An anything-to-anything transformer trained on Pokemon image-audio-text triplets.
 
-import torchvision.transforms.functional as F
+Architecture:
+    Input sequence: [TEXT_TOKENS | IMAGE_PATCHES | AUDIO_CODES]
+    Each modality embedded independently → GPT2 transformer → per-modality output heads.
+
+Losses:
+    - Text:  CrossEntropy (reconstruct input token IDs)
+    - Image: MSE (reconstruct patch pixel values)
+    - Audio: CrossEntropy (predict discrete SNAC codebook indices)
+
+Usage:
+    python model.py --audio-path ./audio --epochs 100 --device cuda
+"""
+
+import argparse
+from pathlib import Path
+from typing import List, Dict, Tuple, Optional
 
 import torch
-from torch.utils.data import Dataset
-from torchvision.transforms import Resize, ToTensor
+import torch.nn as nn
 import torch.optim as optim
-from PIL import Image
+from torch.utils.data import Dataset, DataLoader
+
+import torchvision.transforms.functional as TF
+from torchvision.transforms import Resize
 
 import torchaudio
-
-import torch.nn as nn
+from tqdm import tqdm
 
 from datasets import load_dataset
-from torch.utils.data import DataLoader
-
 from snac import SNAC
 from transformers import GPT2Model, GPT2Config, AutoTokenizer
 
-from tqdm import tqdm
 
-class AudioTokenizer():
-    def __init__(self):
-        self.tokenizer = SNAC.from_pretrained("hubertsiuzdak/snac_32khz").eval()
+# ---------------------------------------------------------------------------
+# Audio Tokenizer (SNAC wrapper)
+# ---------------------------------------------------------------------------
 
-    def flatten_codes(self, codes: List[torch.Tensor]) -> torch.Tensor:
-        res = torch.cat(codes, dim=-1)
-        return res
-    
-    def unflatten_codes(self, flat: torch.Tensor, n_lists: int = 4) -> torch.Tensor:
-        total = flat.shape[-1]
-        divisor = (2 ** n_lists - 1)
+class AudioTokenizer:
+    """Wraps SNAC 32kHz for encoding/decoding audio to discrete codes.
+
+    SNAC produces 4 VQ levels with codebook size 4096 each:
+        Level 0 (coarsest): ~12 codes/sec
+        Level 1:            ~24 codes/sec
+        Level 2:            ~48 codes/sec
+        Level 3 (finest):   ~96 codes/sec
+        Total flattened:   ~180 codes/sec
+
+    Codes are INTEGER indices in [0, 4095].
+    """
+
+    CODEBOOK_SIZE = 4096
+    NUM_LEVELS = 4
+    CODES_PER_SECOND = 180  # approximate total flat codes per second
+
+    def __init__(self, device="cpu"):
+        self.device = device
+        self.model = SNAC.from_pretrained("hubertsiuzdak/snac_32khz").eval().to(device)
+
+    def encode(self, audio: torch.Tensor) -> torch.Tensor:
+        """Encode audio waveform to flattened SNAC codes.
+
+        Args:
+            audio: (batch, channels, samples) at 32kHz
+
+        Returns:
+            (batch, total_codes) integer tensor of codebook indices
+        """
+        with torch.inference_mode():
+            codes = self.model.encode(audio.to(self.device))
+        # codes: list of 4 tensors [(B, n), (B, 2n), (B, 4n), (B, 8n)]
+        flat = torch.cat(codes, dim=-1)  # (B, 15n)
+        return flat.cpu()
+
+    def decode(self, flat_codes: torch.Tensor) -> torch.Tensor:
+        """Decode flattened SNAC codes back to audio waveform."""
+        total = flat_codes.shape[-1]
+        divisor = 2 ** self.NUM_LEVELS - 1  # 15
 
         if total % divisor != 0:
-            raise ValueError("n_lists not compatible with total size.")
-        
-        k: int = int (total / divisor)
-        splits = [k * (2**i) for i in range(n_lists)]
-        codes = torch.split(flat, split_size_or_sections=splits, dim=-1)
-        return list(codes)
-    
-    def encode(self, audio):
-        codes = []
-        with torch.inference_mode():
-            codes = self.tokenizer.encode(audio)
-        return self.flatten_codes(codes)
-    
-    def decode(self, tokens):
-        sequence = self.unflatten_codes(tokens)
-        audio_hat = self.tokenizer.decode(sequence)
+            raise ValueError(
+                f"Total codes {total} not divisible by {divisor}. "
+                f"Trim or pad to a multiple of {divisor}."
+            )
 
-        return audio_hat
-    
-class ToTensor(nn.Module):
-    def __init__(self) -> None:
-        return
+        k = total // divisor
+        splits = [k * (2 ** i) for i in range(self.NUM_LEVELS)]
+        codes = list(torch.split(flat_codes.to(self.device), splits, dim=-1))
 
-    def __call__(self, pic):
-        return F.to_tensor(pic)
+        audio_hat = self.model.decode(codes)
+        return audio_hat.cpu()
 
-    def __repr__(self) -> str:
-        return f"{self.__class__.__name__}()"
+
+# ---------------------------------------------------------------------------
+# Dataset
+# ---------------------------------------------------------------------------
 
 class ImageAudioTextDataset(Dataset):
-    def __init__(self, audio_path: str):
+    """Pokemon image-audio-text triplet dataset.
+
+    - Images: reach-vb/pokemon-blip-captions (HuggingFace)
+    - Audio:  Pokemon cry .wav files → SNAC discrete codes
+    - Text:   BLIP captions
+    """
+
+    # Padding code for audio sequences shorter than max_audio_codes.
+    # Uses index=CODEBOOK_SIZE (4096), which is outside the valid codebook [0, 4095].
+    # The audio embedding table has size CODEBOOK_SIZE+1 to accommodate this.
+    AUDIO_PAD_CODE = AudioTokenizer.CODEBOOK_SIZE  # 4096
+
+    def __init__(
+        self,
+        audio_path: str,
+        image_size: int = 128,
+        max_audio_codes: int = 540,
+        max_samples: Optional[int] = None,
+        device: str = "cpu",
+    ):
         self.audio_path = Path(audio_path)
+        self.image_size = image_size
+        self.max_audio_codes = max_audio_codes
+
         self.image_data = load_dataset("reach-vb/pokemon-blip-captions")
-        self.image_transform = torch.nn.Sequential(
-            Resize((128, 128)),
-            ToTensor()
-        )
-        self.audio_tokenizer = AudioTokenizer()
-        self.triples = self.create_triples()
+        self.resize = Resize((image_size, image_size))
+        self.audio_tokenizer = AudioTokenizer(device=device)
 
-    def create_triples(self) -> List[Dict[str, str]]:
+        self.triples = self._build_triples(max_samples)
 
+    def _build_triples(self, max_samples: Optional[int]) -> List[Dict]:
         image_dataset = self.image_data["train"]
+        audio_files = sorted(self.audio_path.glob("*.wav"))
 
-        audio_files = list(self.audio_path.glob('*.wav'))
+        n = min(len(image_dataset), len(audio_files))
+        if max_samples:
+            n = min(n, max_samples)
 
         triples = []
+        for i in tqdm(range(n), desc="Building dataset"):
+            # --- Audio ---
+            waveform, sr = torchaudio.load(str(audio_files[i]))
 
-        for index, pair in enumerate(image_dataset):
+            # Resample to 32kHz if needed
+            if sr != 32000:
+                waveform = torchaudio.transforms.Resample(sr, 32000)(waveform)
 
-            if index < len(audio_files):
+            # Ensure mono
+            if waveform.shape[0] > 1:
+                waveform = waveform.mean(dim=0, keepdim=True)
 
-                if index % 10 == 0 or index == 0:
-                    print("Preparing batch #" + str(index))
+            # Encode raw audio to SNAC codes (no raw-audio padding needed!)
+            audio_codes = self.audio_tokenizer.encode(waveform.unsqueeze(0))  # (1, total_codes)
+            audio_codes = audio_codes.squeeze(0)  # (total_codes,)
 
-                init_audio_tensor = torchaudio.load(str(audio_files[index]))[0]
-                init_audio_tensor = init_audio_tensor[None, :, :]
+            # Pad or truncate codes to fixed length
+            if audio_codes.shape[0] > self.max_audio_codes:
+                audio_codes = audio_codes[: self.max_audio_codes]
+            elif audio_codes.shape[0] < self.max_audio_codes:
+                pad = torch.full(
+                    (self.max_audio_codes - audio_codes.shape[0],),
+                    self.AUDIO_PAD_CODE,
+                    dtype=audio_codes.dtype,
+                )
+                audio_codes = torch.cat([audio_codes, pad])
 
-                batch_size, feature_dim,  seq_length, = init_audio_tensor.shape
-                # 100548 is max audio tensor length
-                padding = torch.full((init_audio_tensor.shape[0], init_audio_tensor.shape[1], 100548 - seq_length), 
-                             0, 
-                             dtype=init_audio_tensor.dtype, 
-                             device=init_audio_tensor.device)
-                
-                padded_tensor = torch.cat([init_audio_tensor, padding], dim=2)
+            # --- Image ---
+            img = image_dataset[i]["image"]
+            img_tensor = TF.to_tensor(img)
+            if img_tensor.shape[0] == 4:  # RGBA → RGB
+                img_tensor = img_tensor[:3]
+            elif img_tensor.shape[0] == 1:  # Grayscale → RGB
+                img_tensor = img_tensor.repeat(3, 1, 1)
+            img_tensor = self.resize(img_tensor)
 
-                audio_tensor = self.audio_tokenizer.encode(padded_tensor)
+            triples.append(
+                {
+                    "image": img_tensor,        # (3, H, W) float
+                    "audio_codes": audio_codes,  # (max_audio_codes,) long
+                    "text": image_dataset[i]["text"],
+                }
+            )
 
-                triples.append({
-                    'image': self.image_transform(pair["image"]),
-                    'text': pair["text"],
-                    'audio': audio_tensor
-                })
-
+        print(f"Built {len(triples)} triplets")
         return triples
 
     def __len__(self):
         return len(self.triples)
 
-    def __getitem__(self, idx: int) -> Tuple[torch.Tensor, torch.Tensor, str]:
+    def __getitem__(self, idx):
         item = self.triples[idx]
-        
-        # Load and process image
-        image_tensor = item["image"]
+        return item["image"], item["audio_codes"], item["text"]
 
-        # Load and process audio
-        audio_tensor = item["audio"]
 
-        return image_tensor, audio_tensor, item['text']
-    
-class ImageEmbedding(nn.Module):
-    def __init__(self, input_channels=3, image_size=128, embedding_dim=192): # 768
+# ---------------------------------------------------------------------------
+# Model Components
+# ---------------------------------------------------------------------------
+
+class PatchEmbedding(nn.Module):
+    """Patchify image and project each patch to embedding dim.
+
+    For image_size=128, patch_size=16: produces 8×8 = 64 image tokens.
+    Each token represents a 16×16×3 = 768-dim patch.
+    """
+
+    def __init__(self, image_size=128, patch_size=16, in_channels=3, embed_dim=192):
         super().__init__()
-        self.conv = nn.Conv2d(input_channels, 32, kernel_size=3, stride=2, padding=1)
-        self.pool = nn.AdaptiveAvgPool2d((1, 1))
-        self.fc = nn.Linear(32, embedding_dim)
+        self.patch_size = patch_size
+        self.num_patches = (image_size // patch_size) ** 2
+        self.patch_dim = in_channels * patch_size * patch_size
+        self.projection = nn.Linear(self.patch_dim, embed_dim)
 
     def forward(self, x):
-        # x shape: (batch_size, channels, height, width)
-        x = self.conv(x)
-        x = self.pool(x)
-        x = x.view(x.size(0), -1)  # Flatten
-        x = self.fc(x)
-        return x
-    
-class ImageEmbeddingLoss(nn.MSELoss): # Module 
-    def __init__(self, n_ctx=1024, embedding_dim=128):
-        super().__init__()
-        self.n_ctx = n_ctx
-        self.embedding_dim = embedding_dim
-        
-        # Projection layer to match dimensions
-        self.projection = nn.Linear(3 * 128 * 128, n_ctx * embedding_dim)
-        
-    # Needs backward function!
-    def forward(self, image_outputs, images):
-        # Flatten the images
-        batch_size = images.size(0)
-        flattened_images = images.view(batch_size, -1)
-        
-        # Project flattened images to match image_outputs dimensions
-        projected_images = self.projection(flattened_images)
-        projected_images = projected_images.view(batch_size, self.n_ctx, self.embedding_dim)
+        """(B, 3, H, W) → (B, num_patches, embed_dim)"""
+        B, C, H, W = x.shape
+        p = self.patch_size
 
-        # Compute mean squared error between embeddings
-        loss = nn.MSELoss()(image_outputs, projected_images)
-        return loss
-    
-class AudioEmbeddingLoss(nn.MSELoss): # Module
-    def __init__(self, context_size=1024, audio_size=540, embedding_dim=64):
-        super().__init__()
-        self.audio_size = audio_size
-        self.embedding_dim = embedding_dim
-        self.context_size=context_size
-        
-        # Projection layer to match dimensions - FIX
-        self.projection = nn.Linear(audio_size, embedding_dim)
-        
-    def forward(self, audio_outputs, audios):
+        # Reshape into patches
+        x = x.unfold(2, p, p).unfold(3, p, p)         # (B, C, H//p, W//p, p, p)
+        x = x.contiguous().view(B, C, -1, p, p)        # (B, C, num_patches, p, p)
+        x = x.permute(0, 2, 1, 3, 4)                   # (B, num_patches, C, p, p)
+        x = x.contiguous().view(B, -1, self.patch_dim)  # (B, num_patches, C*p*p)
 
-        #print(audios.shape)
-        #print(audio_outputs.shape)
-        #print(audios.dtype)
-        #print(audio_outputs.dtype)
+        return self.projection(x)
 
-        if audios.dim() == 3 and audios.size(1) == 1:
-            audios = audios.squeeze(1)
-        
-        # Pad audios to match the context size
-        batch_size = audios.size(0)
-        padded_audios = torch.zeros(batch_size, self.context_size, self.audio_size, device=audios.device)
-        padded_audios[:, :self.audio_size, :] = audios.unsqueeze(1).expand(-1, self.audio_size, -1)
-
-        #batch_size = audios.size(0)
-        #flattened_audios = audios.view(batch_size, -1)
-        
-        # Project flattened images to match image_outputs dimensions
-        projected_audios = self.projection(padded_audios)
-        projected_audios = padded_audios.view(batch_size, self.context_size, self.audio_size)
-
-        #print(projected_audios.shape)
-        #print(projected_audios.dtype)
-        #print(audio_outputs.shape)
-        #print(audio_outputs.dtype)
-
-        # Compute mean squared error between embeddings
-        loss = nn.MSELoss()(audio_outputs, projected_audios)
-        return loss
-
-class ModalityEmbedding(nn.Module):
-    def __init__(self, embedding_dim):
-        super().__init__()
-        self.embedding = nn.Embedding(3, embedding_dim)  # 3 modalities: text, image, audio
-
-    def forward(self, x):
-        return self.embedding(x)
 
 class MultimodalTransformer(nn.Module):
+    """Multimodal GPT2-based transformer for text-image-audio.
+
+    Sequence layout: [TEXT_TOKENS | IMAGE_PATCHES | AUDIO_CODES]
+    - Text:  nn.Embedding(vocab_size, H)         → CrossEntropy head
+    - Image: PatchEmbedding (64 tokens for 128px) → MSE head (reconstruct patches)
+    - Audio: nn.Embedding(4097, H)                → CrossEntropy head (predict SNAC codes)
+
+    BUG FIXES over original:
+    - Audio codes were fed as floats through nn.Linear → now discrete nn.Embedding
+    - AudioEmbeddingLoss threw away its own projection → now proper CrossEntropy
+    - Image was compressed to 1 token → now 64 patch tokens
+    - All heads were applied to all positions → now per-modality slicing
+    """
+
     def __init__(self, config):
         super().__init__()
         self.config = config
 
-        print(config)
-
-        # Embeddings
+        # --- Embeddings ---
         self.text_embeddings = nn.Embedding(config.vocab_size, config.hidden_size)
-        self.image_embedding = ImageEmbedding(
-            input_channels=3,
-            image_size=128,
-            embedding_dim=config.hidden_size
-        )
-        self.audio_embeddings = nn.Linear(config.max_audio_size, config.hidden_size)
-        self.modality_embeddings = ModalityEmbedding(config.hidden_size)
 
-        # Transformer
+        self.patch_embed = PatchEmbedding(
+            image_size=config.image_size,
+            patch_size=config.patch_size,
+            in_channels=3,
+            embed_dim=config.hidden_size,
+        )
+        self.num_image_tokens = (config.image_size // config.patch_size) ** 2
+
+        # +1 for the PAD code at index 4096
+        self.audio_embeddings = nn.Embedding(
+            config.snac_vocab_size + 1, config.hidden_size, padding_idx=config.snac_vocab_size
+        )
+
+        # Modality type embeddings: 0=text, 1=image, 2=audio
+        self.modality_embeddings = nn.Embedding(3, config.hidden_size)
+
+        # --- Transformer backbone ---
         self.transformer = GPT2Model(config)
 
-        # Output heads
+        # --- Output heads (per-modality) ---
         self.text_head = nn.Linear(config.hidden_size, config.vocab_size)
-        self.image_head = nn.Linear(config.hidden_size, config.image_embedding_size) #768 -> 128 - might wanna change to recreate image lol
-        self.audio_head = nn.Linear(config.hidden_size, config.max_audio_size) # same here rn is 768 -> 540 - good
 
-    def forward(self, input_ids=None, image_features=None, audio_features=None, attention_mask=None):
-        batch_size = input_ids.shape[0] if input_ids is not None else image_features.shape[0]
-        seq_length = self.config.max_position_embeddings
+        self.image_head = nn.Linear(
+            config.hidden_size,
+            3 * config.patch_size * config.patch_size,  # predict patch pixels
+        )
 
-        #print("Forward pass")
+        # Predict SNAC codebook indices (classification over 4096 codes)
+        self.audio_head = nn.Linear(config.hidden_size, config.snac_vocab_size)
 
-        # Prepare embeddings
-        embeddings = torch.zeros(batch_size, seq_length, self.config.hidden_size).to(self.text_embeddings.weight.device)
-        modality_ids = torch.zeros(batch_size, seq_length, dtype=torch.long).to(self.text_embeddings.weight.device)
+    def forward(self, input_ids, images, audio_codes, attention_mask=None):
+        """
+        Args:
+            input_ids:   (B, T_text)   text token IDs
+            images:      (B, 3, H, W)  image tensors
+            audio_codes: (B, T_audio)  SNAC code IDs (long, 0-4095, pad=4096)
 
-        position = 0
-        if input_ids is not None:
-            #print(input_ids.shape)
-            text_length = input_ids.shape[1]
-            embeddings[:, position:position+text_length] = self.text_embeddings(input_ids)
-            modality_ids[:, position:position+text_length] = 0  # 0 for text
-            position += text_length
+        Returns:
+            text_logits:  (B, T_text, vocab_size)
+            image_preds:  (B, num_patches, patch_dim)
+            audio_logits: (B, T_audio, snac_vocab_size)
+        """
+        B = input_ids.shape[0]
+        device = input_ids.device
 
-        if image_features is not None:
-            #print(image_features.shape)
-            #image_length = image_features.shape[1] # flatten image into sequence?
-            #embeddings[:, position:position+image_length] = self.image_embeddings(image_features)
-            image_embeddings = self.image_embedding(image_features)
-            image_length = 1  # Since we're reducing the image to a single embedding
-            embeddings[:, position:position+image_length] = image_embeddings.unsqueeze(1)
-            modality_ids[:, position:position+image_length] = 1  # 1 for image
-            position += image_length
+        # Embed each modality
+        text_emb = self.text_embeddings(input_ids)     # (B, T_text, H)
+        image_emb = self.patch_embed(images)            # (B, num_patches, H)
+        audio_emb = self.audio_embeddings(audio_codes)  # (B, T_audio, H)
 
-        if audio_features is not None:
-            #print(audio_features.shape)
-            audio_length = audio_features.shape[1]
+        T_text = text_emb.shape[1]
+        T_image = image_emb.shape[1]
+        T_audio = audio_emb.shape[1]
+        T_total = T_text + T_image + T_audio
 
-            #print(audio_features.float())
+        assert T_total <= self.config.n_positions, (
+            f"Total sequence length {T_total} exceeds max {self.config.n_positions}. "
+            f"Text={T_text}, Image={T_image}, Audio={T_audio}"
+        )
 
-            embeddings[:, position:position+audio_length] = self.audio_embeddings(audio_features.float())
-            modality_ids[:, position:position+audio_length] = 2  # 2 for audio
+        # Concatenate: [text | image | audio]
+        embeddings = torch.cat([text_emb, image_emb, audio_emb], dim=1)
 
-        # Add modality embeddings
-        embeddings += self.modality_embeddings(modality_ids)
+        # Add modality type embeddings
+        modality_ids = torch.cat(
+            [
+                torch.zeros(B, T_text, dtype=torch.long, device=device),
+                torch.ones(B, T_image, dtype=torch.long, device=device),
+                torch.full((B, T_audio), 2, dtype=torch.long, device=device),
+            ],
+            dim=1,
+        )
+        embeddings = embeddings + self.modality_embeddings(modality_ids)
 
-        # Create attention mask if not provided
+        # Attention mask
         if attention_mask is None:
-            attention_mask = torch.ones(batch_size, seq_length).to(self.text_embeddings.weight.device)
+            attention_mask = torch.ones(B, T_total, device=device)
 
-        # Pass through transformer
+        # Transformer
         outputs = self.transformer(inputs_embeds=embeddings, attention_mask=attention_mask)
-        hidden_states = outputs.last_hidden_state
+        hidden = outputs.last_hidden_state  # (B, T_total, H)
 
-        # Generate outputs for each modality
-        text_output = self.text_head(hidden_states)
-        image_output = self.image_head(hidden_states)
-        audio_output = self.audio_head(hidden_states)
+        # Apply heads only to their modality's positions
+        text_hidden = hidden[:, :T_text, :]
+        image_hidden = hidden[:, T_text : T_text + T_image, :]
+        audio_hidden = hidden[:, T_text + T_image :, :]
 
-        return text_output, image_output, audio_output
+        text_logits = self.text_head(text_hidden)    # (B, T_text, vocab_size)
+        image_preds = self.image_head(image_hidden)  # (B, num_patches, patch_dim)
+        audio_logits = self.audio_head(audio_hidden)  # (B, T_audio, 4096)
 
-# Example usage
-config = GPT2Config.from_pretrained('gpt2')
-config.image_embedding_size = 128  # Example size, adjust as needed
-config.audio_embedding_size = 64
-config.hidden_size = 192
+        return text_logits, image_preds, audio_logits
 
-config.max_audio_size = 540
 
-model = MultimodalTransformer(config)
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
 
-# Example forward pass
-batch_size = 4
-seq_length = 512
+def images_to_patch_targets(images: torch.Tensor, patch_size: int) -> torch.Tensor:
+    """Convert images to flattened patch targets for MSE loss.
 
-# Usage
-dataset = ImageAudioTextDataset('/Users/samherring/Desktop/Projects/kandinsky/audio')
-image, audio, text = dataset[0]
+    (B, 3, H, W) → (B, num_patches, 3*patch_size*patch_size)
+    """
+    B, C, H, W = images.shape
+    p = patch_size
+    x = images.unfold(2, p, p).unfold(3, p, p)
+    x = x.contiguous().view(B, C, -1, p, p)
+    x = x.permute(0, 2, 1, 3, 4)
+    x = x.contiguous().view(B, -1, C * p * p)
+    return x
 
-tokenizer = AutoTokenizer.from_pretrained("gpt2")
 
-#input_ids = torch.randint(0, config.vocab_size, (batch_size, 50))  # 50 text tokens
-#image_features = torch.randn(batch_size, 10, config.image_embedding_size)  # 10 image tokens
-#audio_features = torch.randn(batch_size, 20, config.audio_embedding_size)  # 20 audio tokens
+def build_config(
+    hidden_size: int = 192,
+    n_head: int = 6,
+    n_layer: int = 6,
+    image_size: int = 128,
+    patch_size: int = 16,
+    max_audio_codes: int = 540,
+) -> GPT2Config:
+    """Build GPT2Config with multimodal extensions."""
+    config = GPT2Config(
+        vocab_size=50257,  # GPT2 tokenizer vocab
+        n_positions=1024,
+        n_embd=hidden_size,
+        n_head=n_head,
+        n_layer=n_layer,
+        n_inner=hidden_size * 4,
+    )
+    # Custom attributes for our model
+    config.hidden_size = hidden_size
+    config.image_size = image_size
+    config.patch_size = patch_size
+    config.snac_vocab_size = AudioTokenizer.CODEBOOK_SIZE  # 4096
+    config.max_audio_codes = max_audio_codes
+    return config
 
-#text_output, image_output, audio_output = model(input_ids, image_features, audio_features)
 
-#print(f"Text output shape: {text_output.shape}")
-#print(f"Image output shape: {image_output.shape}")
-#print(f"Audio output shape: {audio_output.shape}")
+# ---------------------------------------------------------------------------
+# Training
+# ---------------------------------------------------------------------------
 
-## Training Loop
+def train(
+    audio_path: str,
+    epochs: int = 100,
+    batch_size: int = 4,
+    lr: float = 1e-4,
+    hidden_size: int = 192,
+    image_size: int = 128,
+    patch_size: int = 16,
+    max_audio_codes: int = 540,
+    max_samples: Optional[int] = None,
+    save_every: int = 10,
+    device: str = "cpu",
+):
+    """Main training loop."""
 
-text_loss_fn = nn.CrossEntropyLoss(ignore_index=-100)  # -100 is typically used for padding
-#image_loss_fn = nn.MSELoss()
-audio_loss_fn = AudioEmbeddingLoss()
+    # --- Config ---
+    config = build_config(
+        hidden_size=hidden_size,
+        image_size=image_size,
+        patch_size=patch_size,
+        max_audio_codes=max_audio_codes,
+    )
 
-# Define optimizer
-optimizer = optim.AdamW(model.parameters(), lr=0.1)
-model.train()
-total_loss = 0
+    num_image_tokens = (image_size // patch_size) ** 2
+    print(f"Config: hidden={hidden_size}, heads={config.n_head}, layers={config.n_layer}")
+    print(f"Image: {image_size}x{image_size}, patch={patch_size}, tokens={num_image_tokens}")
+    print(f"Audio: max {max_audio_codes} SNAC codes, vocab={config.snac_vocab_size}")
 
-dataloader = DataLoader(dataset, batch_size=4, shuffle=True)
+    # --- Dataset ---
+    dataset = ImageAudioTextDataset(
+        audio_path=audio_path,
+        image_size=image_size,
+        max_audio_codes=max_audio_codes,
+        max_samples=max_samples,
+        device=device,
+    )
+    dataloader = DataLoader(dataset, batch_size=batch_size, shuffle=True)
 
-image_loss_fn = ImageEmbeddingLoss()
+    # --- Model ---
+    model = MultimodalTransformer(config).to(device)
+    total_params = sum(p.numel() for p in model.parameters())
+    trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    print(f"Model parameters: {total_params:,} total, {trainable_params:,} trainable")
 
-for epoch in range(100):  # Changed from 'i' to 'epoch' for clarity
-    for batch in tqdm(dataloader, desc=f"Epoch {epoch+1}/100"):
-        images, audios, texts = batch
-        
-        # Tokenize the entire batch of texts
-        tokenizer.pad_token = tokenizer.eos_token
-        input_ids = tokenizer(texts, return_tensors="pt", padding=True, truncation=True).input_ids
-        
-        optimizer.zero_grad()
+    # --- Losses ---
+    text_loss_fn = nn.CrossEntropyLoss(ignore_index=-100)
+    image_loss_fn = nn.MSELoss()
+    audio_loss_fn = nn.CrossEntropyLoss(
+        ignore_index=ImageAudioTextDataset.AUDIO_PAD_CODE
+    )
 
-        # Forward pass
-        text_outputs, image_outputs, audio_outputs = model(input_ids, images, audios)
+    # --- Optimizer ---
+    optimizer = optim.AdamW(model.parameters(), lr=lr, weight_decay=0.01)
 
-        #print(input_ids.view(-1))
-        #print(text_outputs.view(-1))
-        #print(input_ids.shape)
-        #print(text_outputs.shape)
-        seq_length = input_ids.size(1)
-        text_outputs = text_outputs[:, :seq_length, :]
+    # --- Tokenizer ---
+    tokenizer = AutoTokenizer.from_pretrained("gpt2")
+    tokenizer.pad_token = tokenizer.eos_token
 
-        # Reshape for loss calculation
-        text_outputs_flat = text_outputs.reshape(-1, text_outputs.size(-1))
-        input_ids_flat = input_ids.reshape(-1)
+    # --- Training loop ---
+    model.train()
+    Path("checkpoints").mkdir(exist_ok=True)
 
-        # Print flattened shapes for debugging
-        #print(f"Flattened text_outputs shape: {text_outputs_flat.shape}")
-        #print(f"Flattened input_ids shape: {input_ids_flat.shape}")
+    for epoch in range(epochs):
+        epoch_loss = 0.0
+        epoch_text_loss = 0.0
+        epoch_image_loss = 0.0
+        epoch_audio_loss = 0.0
+        n_batches = 0
 
-        # Calculate loss
-        #print("Computing text loss...")
-        text_loss = text_loss_fn(text_outputs_flat, input_ids_flat)
+        for batch in tqdm(dataloader, desc=f"Epoch {epoch + 1}/{epochs}"):
+            images, audio_codes, texts = batch
+            images = images.float().to(device)
+            audio_codes = audio_codes.long().to(device)
 
-        images = images.float()
-        #print("Computing image loss...")
-        image_loss = image_loss_fn(image_outputs, images)
+            # Tokenize text
+            encoded = tokenizer(
+                list(texts),
+                return_tensors="pt",
+                padding=True,
+                truncation=True,
+                max_length=128,
+            )
+            input_ids = encoded.input_ids.to(device)
 
-        audios = audios.float()
-        #print("Computing audio loss...")
-        audio_loss = audio_loss_fn(audio_outputs, audios)
+            optimizer.zero_grad()
 
-        # Combine losses
-        loss = text_loss + image_loss + audio_loss
+            # Forward
+            text_logits, image_preds, audio_logits = model(
+                input_ids, images, audio_codes
+            )
 
-        # Backward pass and optimize
-        #print("Backward pass")
-        loss.backward()
-        optimizer.step()
+            # --- Text loss ---
+            text_loss = text_loss_fn(
+                text_logits.reshape(-1, text_logits.size(-1)),
+                input_ids.reshape(-1),
+            )
 
-        total_loss += loss.item()
+            # --- Image loss (reconstruct patches) ---
+            patch_targets = images_to_patch_targets(images, patch_size).to(device)
+            image_loss = image_loss_fn(image_preds, patch_targets)
 
-    avg_loss = total_loss / len(dataset)
-    print(f"Epoch {epoch+1}/100, Loss: {avg_loss:.4f}")
+            # --- Audio loss (predict SNAC codes) ---
+            audio_loss = audio_loss_fn(
+                audio_logits.reshape(-1, audio_logits.size(-1)),
+                audio_codes.reshape(-1),
+            )
 
-        #print(f"Text output shape: {text_outputs.shape}")
-        #print(f"Image output shape: {image_outputs.shape}")
-        #print(f"Audio output shape: {audio_outputs.shape}")
-    
-print("Done")
+            # Combined loss
+            loss = text_loss + image_loss + audio_loss
+
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            optimizer.step()
+
+            epoch_loss += loss.item()
+            epoch_text_loss += text_loss.item()
+            epoch_image_loss += image_loss.item()
+            epoch_audio_loss += audio_loss.item()
+            n_batches += 1
+
+        # Per-epoch logging
+        print(
+            f"Epoch {epoch + 1}/{epochs} | "
+            f"Loss: {epoch_loss / n_batches:.4f} | "
+            f"Text: {epoch_text_loss / n_batches:.4f} | "
+            f"Image: {epoch_image_loss / n_batches:.4f} | "
+            f"Audio: {epoch_audio_loss / n_batches:.4f}"
+        )
+
+        # Save checkpoint
+        if (epoch + 1) % save_every == 0:
+            ckpt_path = f"checkpoints/epoch_{epoch + 1}.pt"
+            torch.save(
+                {
+                    "epoch": epoch + 1,
+                    "model_state_dict": model.state_dict(),
+                    "optimizer_state_dict": optimizer.state_dict(),
+                    "config": config,
+                },
+                ckpt_path,
+            )
+            print(f"  → Saved checkpoint: {ckpt_path}")
+
+    print("Training complete!")
+    return model
+
+
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Train Kandinsky multimodal model")
+    parser.add_argument(
+        "--audio-path", type=str, required=True, help="Path to directory of .wav files"
+    )
+    parser.add_argument("--epochs", type=int, default=100)
+    parser.add_argument("--batch-size", type=int, default=4)
+    parser.add_argument("--lr", type=float, default=1e-4)
+    parser.add_argument("--hidden-size", type=int, default=192)
+    parser.add_argument("--image-size", type=int, default=128)
+    parser.add_argument("--patch-size", type=int, default=16)
+    parser.add_argument("--max-audio-codes", type=int, default=540)
+    parser.add_argument("--max-samples", type=int, default=None)
+    parser.add_argument("--save-every", type=int, default=10)
+    parser.add_argument(
+        "--device",
+        type=str,
+        default="cuda" if torch.cuda.is_available() else "cpu",
+    )
+    args = parser.parse_args()
+
+    train(
+        audio_path=args.audio_path,
+        epochs=args.epochs,
+        batch_size=args.batch_size,
+        lr=args.lr,
+        hidden_size=args.hidden_size,
+        image_size=args.image_size,
+        patch_size=args.patch_size,
+        max_audio_codes=args.max_audio_codes,
+        max_samples=args.max_samples,
+        save_every=args.save_every,
+        device=args.device,
+    )
+
