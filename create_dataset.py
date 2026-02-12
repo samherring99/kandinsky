@@ -1,119 +1,66 @@
-import json
-import random
-from pathlib import Path
-from typing import List, Dict, Tuple
+"""
+Dataset creation / inspection script for Kandinsky.
 
-import torchvision.transforms.functional as F
+Builds the ImageAudioTextDataset and prints shapes + stats.
+Can also save the preprocessed dataset to disk to avoid re-encoding SNAC every run.
 
+Usage:
+    python create_dataset.py --audio-path ./audio
+    python create_dataset.py --audio-path ./audio --save-to ./cached_dataset.pt
+"""
+
+import argparse
 import torch
-from torch.utils.data import Dataset
-from torchvision.transforms import Resize, ToTensor
-from PIL import Image
+from model import ImageAudioTextDataset, AudioTokenizer
 
-import torchaudio
 
-from torch import nn
+def main():
+    parser = argparse.ArgumentParser(description="Build and inspect the Kandinsky dataset")
+    parser.add_argument("--audio-path", type=str, required=True, help="Path to .wav files")
+    parser.add_argument("--max-samples", type=int, default=None)
+    parser.add_argument("--image-size", type=int, default=128)
+    parser.add_argument("--max-audio-codes", type=int, default=540)
+    parser.add_argument("--save-to", type=str, default=None, help="Save preprocessed dataset to .pt file")
+    parser.add_argument("--device", type=str, default="cpu")
+    args = parser.parse_args()
 
-from datasets import load_dataset
+    dataset = ImageAudioTextDataset(
+        audio_path=args.audio_path,
+        image_size=args.image_size,
+        max_audio_codes=args.max_audio_codes,
+        max_samples=args.max_samples,
+        device=args.device,
+    )
 
-from snac import SNAC
+    print(f"\nDataset size: {len(dataset)} triplets")
 
-class AudioTokenizer():
-    def __init__(self):
-        self.tokenizer = SNAC.from_pretrained("hubertsiuzdak/snac_32khz").eval()
+    # Inspect first sample
+    image, audio_codes, text = dataset[0]
+    print(f"\nSample 0:")
+    print(f"  Image shape:  {image.shape}  (dtype={image.dtype})")
+    print(f"  Audio codes:  {audio_codes.shape}  (dtype={audio_codes.dtype})")
+    print(f"  Audio range:  [{audio_codes.min().item()}, {audio_codes.max().item()}]")
+    print(f"  Caption:      {text}")
 
-    def flatten_codes(self, codes: List[torch.Tensor]) -> torch.Tensor:
-        res = torch.cat(codes, dim=-1)
-        return res
-    
-    def unflatten_codes(self, flat: torch.Tensor, n_lists: int = 4) -> torch.Tensor:
-        total = flat.shape[-1]
-        divisor = (2 ** n_lists - 1)
+    # Stats across dataset
+    pad_code = ImageAudioTextDataset.AUDIO_PAD_CODE
+    non_pad_counts = []
+    for i in range(len(dataset)):
+        _, ac, _ = dataset[i]
+        non_pad = (ac != pad_code).sum().item()
+        non_pad_counts.append(non_pad)
 
-        if total % divisor != 0:
-            raise ValueError("n_lists not compatible with total size.")
-        
-        k: int = int (total / divisor)
-        splits = [k * (2**i) for i in range(n_lists)]
-        codes = torch.split(flat, split_size_or_sections=splits, dim=-1)
-        return list(codes)
-    
-    def encode(self, audio):
-        codes = []
-        with torch.inference_mode():
-            codes = self.tokenizer.encode(audio)
-        return self.flatten_codes(codes)
-    
-    def decode(self, tokens):
-        sequence = self.unflatten_codes(tokens)
-        audio_hat = self.tokenizer.decode(sequence)
+    print(f"\nAudio code stats (out of {args.max_audio_codes} max):")
+    print(f"  Min non-pad codes: {min(non_pad_counts)}")
+    print(f"  Max non-pad codes: {max(non_pad_counts)}")
+    print(f"  Mean non-pad codes: {sum(non_pad_counts) / len(non_pad_counts):.1f}")
 
-        return audio_hat
-    
-class ToTensor(nn.Module):
-    def __init__(self) -> None:
-        return
+    # Optionally save to disk
+    if args.save_to:
+        torch.save(dataset.triples, args.save_to)
+        print(f"\nSaved preprocessed dataset to {args.save_to}")
 
-    def __call__(self, pic):
-        return F.to_tensor(pic)
 
-    def __repr__(self) -> str:
-        return f"{self.__class__.__name__}()"
+if __name__ == "__main__":
+    main()
 
-class ImageAudioTextDataset(Dataset):
-    def __init__(self, audio_path: str, max_samples: int = None):
-        self.audio_path = Path(audio_path)
-        self.image_data = load_dataset("reach-vb/pokemon-blip-captions")
-        self.image_transform = torch.nn.Sequential(
-            Resize((216, 216)),
-            ToTensor()
-        )
-        self.audio_tokenizer = AudioTokenizer()
-        self.triples = self.create_triples(max_samples)
-
-    def create_triples(self, max_samples: int) -> List[Dict[str, str]]:
-
-        image_dataset = self.image_data["train"]
-
-        audio_files = list(self.audio_path.glob('*.wav'))
-
-        triples = []
-
-        for index, pair in enumerate(image_dataset):
-
-            if index < len(audio_files):
-
-                init_audio_tensor = torchaudio.load(str(audio_files[index]))[0]
-                init_audio_tensor = init_audio_tensor[None, :, :]
-                audio_tensor = self.audio_tokenizer.encode(init_audio_tensor) 
-
-                triples.append({
-                    'image': self.image_transform(pair["image"]),
-                    'caption': pair["text"],
-                    'audio': audio_tensor
-                })
-        if index % 5 == 0 or index == 0:
-            print(index)
-
-        return triples
-
-    def __len__(self):
-        return len(self.triples)
-
-    def __getitem__(self, idx: int) -> Tuple[torch.Tensor, torch.Tensor, str]:
-        item = self.triples[idx]
-        
-        # Load and process image
-        image_tensor = item["image"]
-
-        # Load and process audio
-        audio_tensor = item["audio"]
-
-        return image_tensor, audio_tensor, item['text']
-
-# Usage
-dataset = ImageAudioTextDataset('/Users/samherring/Desktop/Projects/kandinsky/audio', max_samples=100)
-image, audio, text = dataset[0]
-print(f"Image shape: {image.shape}")
-print(f"Audio shape: {audio.shape}")
-print(f"Caption: {text}")

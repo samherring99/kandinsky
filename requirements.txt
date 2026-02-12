@@ -1,0 +1,9 @@
+torch>=2.0
+torchaudio>=2.0
+torchvision>=0.15
+snac>=1.2
+transformers>=4.30
+datasets>=2.0
+tqdm
+Pillow
+
