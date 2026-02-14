@@ -17,6 +17,7 @@ Usage:
 """
 
 import argparse
+import random
 from pathlib import Path
 from typing import List, Dict, Tuple, Optional
 
@@ -387,6 +388,76 @@ def build_config(
 
 
 # ---------------------------------------------------------------------------
+# Masked Modality Training
+# ---------------------------------------------------------------------------
+
+# Modality indices
+MOD_TEXT = 0
+MOD_IMAGE = 1
+MOD_AUDIO = 2
+ALL_MODALITIES = [MOD_TEXT, MOD_IMAGE, MOD_AUDIO]
+
+
+def mask_modalities(
+    input_ids: torch.Tensor,
+    images: torch.Tensor,
+    audio_codes: torch.Tensor,
+    mask_prob: float,
+    pad_token_id: int,
+    audio_pad_code: int,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, List[List[int]]]:
+    """Randomly mask modalities per sample in a batch.
+
+    For each sample, with probability `mask_prob`, we blank out 1 or 2
+    modalities (chosen at random). This forces the model to learn cross-modal
+    generation — e.g., reconstruct text from just image + audio.
+
+    The remaining modality provides the "source" signal. At least 1 modality
+    is always kept as input context.
+
+    Masking strategies per sample:
+        - 50% chance: mask 1 modality  (keep 2 as context)
+        - 50% chance: mask 2 modalities (keep 1 as context)
+
+    Args:
+        input_ids:   (B, T_text) text token IDs
+        images:      (B, 3, H, W) image tensors
+        audio_codes: (B, T_audio) SNAC code IDs
+        mask_prob:   probability of applying masking for each sample
+        pad_token_id: token ID to fill blanked text (e.g., eos_token_id)
+        audio_pad_code: code to fill blanked audio (4096)
+
+    Returns:
+        masked_input_ids, masked_images, masked_audio_codes, masks_applied
+        masks_applied: list of lists — which modalities were masked per sample
+    """
+    B = input_ids.shape[0]
+    masked_input_ids = input_ids.clone()
+    masked_images = images.clone()
+    masked_audio_codes = audio_codes.clone()
+    masks_applied = []
+
+    for i in range(B):
+        if random.random() < mask_prob:
+            # Decide how many to mask: 1 or 2
+            num_to_mask = random.choice([1, 2])
+            to_mask = random.sample(ALL_MODALITIES, num_to_mask)
+
+            if MOD_TEXT in to_mask:
+                masked_input_ids[i] = pad_token_id
+            if MOD_IMAGE in to_mask:
+                masked_images[i] = 0.0
+            if MOD_AUDIO in to_mask:
+                masked_audio_codes[i] = audio_pad_code
+
+            masks_applied.append(to_mask)
+        else:
+            masks_applied.append([])  # no masking — reconstruction mode
+
+    return masked_input_ids, masked_images, masked_audio_codes, masks_applied
+
+
+# ---------------------------------------------------------------------------
 # Training
 # ---------------------------------------------------------------------------
 
@@ -401,9 +472,18 @@ def train(
     max_audio_codes: int = 540,
     max_samples: Optional[int] = None,
     save_every: int = 10,
+    mask_prob: float = 0.0,
     device: str = "cpu",
 ):
-    """Main training loop."""
+    """Main training loop.
+
+    Args:
+        mask_prob: Probability of masking modalities per sample (0.0 = no masking,
+            pure reconstruction; 0.5 = 50% of samples get random masking; 1.0 =
+            always mask). When masking is applied, 1-2 random modalities are blanked
+            and the model must generate them from the remaining modality/modalities.
+            This enables any-to-any cross-modal generation.
+    """
 
     # --- Config ---
     config = build_config(
@@ -417,6 +497,10 @@ def train(
     print(f"Config: hidden={hidden_size}, heads={config.n_head}, layers={config.n_layer}")
     print(f"Image: {image_size}x{image_size}, patch={patch_size}, tokens={num_image_tokens}")
     print(f"Audio: max {max_audio_codes} SNAC codes, vocab={config.snac_vocab_size}")
+    if mask_prob > 0:
+        print(f"🎭 Masked modality training ENABLED (mask_prob={mask_prob})")
+    else:
+        print(f"Masked modality training disabled (reconstruction only)")
 
     # --- Dataset ---
     dataset = ImageAudioTextDataset(
@@ -452,6 +536,9 @@ def train(
     model.train()
     Path("checkpoints").mkdir(exist_ok=True)
 
+    # Track masking statistics
+    mask_stats = {"total": 0, "masked": 0, "text_masked": 0, "image_masked": 0, "audio_masked": 0}
+
     for epoch in range(epochs):
         epoch_loss = 0.0
         epoch_text_loss = 0.0
@@ -474,27 +561,55 @@ def train(
             )
             input_ids = encoded.input_ids.to(device)
 
+            # --- Apply modality masking ---
+            if mask_prob > 0:
+                input_ids_masked, images_masked, audio_codes_masked, masks = mask_modalities(
+                    input_ids, images, audio_codes,
+                    mask_prob=mask_prob,
+                    pad_token_id=tokenizer.eos_token_id,
+                    audio_pad_code=ImageAudioTextDataset.AUDIO_PAD_CODE,
+                )
+                # Update stats
+                for m in masks:
+                    mask_stats["total"] += 1
+                    if m:
+                        mask_stats["masked"] += 1
+                    if MOD_TEXT in m:
+                        mask_stats["text_masked"] += 1
+                    if MOD_IMAGE in m:
+                        mask_stats["image_masked"] += 1
+                    if MOD_AUDIO in m:
+                        mask_stats["audio_masked"] += 1
+            else:
+                input_ids_masked = input_ids
+                images_masked = images
+                audio_codes_masked = audio_codes
+
             optimizer.zero_grad()
 
-            # Forward
+            # Forward with (potentially masked) inputs
             text_logits, image_preds, audio_logits = model(
-                input_ids, images, audio_codes
+                input_ids_masked, images_masked, audio_codes_masked
             )
 
-            # --- Text loss ---
+            # --- Losses are computed against ORIGINAL (unmasked) targets ---
+            # This is the key insight: the model receives masked inputs but must
+            # reconstruct the REAL targets, forcing cross-modal generation.
+
+            # Text loss (predict original token IDs)
             text_loss = text_loss_fn(
                 text_logits.reshape(-1, text_logits.size(-1)),
-                input_ids.reshape(-1),
+                input_ids.reshape(-1),  # original targets
             )
 
-            # --- Image loss (reconstruct patches) ---
-            patch_targets = images_to_patch_targets(images, patch_size).to(device)
+            # Image loss (reconstruct original patches)
+            patch_targets = images_to_patch_targets(images, patch_size).to(device)  # original targets
             image_loss = image_loss_fn(image_preds, patch_targets)
 
-            # --- Audio loss (predict SNAC codes) ---
+            # Audio loss (predict original SNAC codes)
             audio_loss = audio_loss_fn(
                 audio_logits.reshape(-1, audio_logits.size(-1)),
-                audio_codes.reshape(-1),
+                audio_codes.reshape(-1),  # original targets
             )
 
             # Combined loss
@@ -528,10 +643,21 @@ def train(
                     "model_state_dict": model.state_dict(),
                     "optimizer_state_dict": optimizer.state_dict(),
                     "config": config,
+                    "mask_prob": mask_prob,
                 },
                 ckpt_path,
             )
             print(f"  → Saved checkpoint: {ckpt_path}")
+
+    # Print masking summary
+    if mask_prob > 0 and mask_stats["total"] > 0:
+        total = mask_stats["total"]
+        print(f"\n🎭 Masking summary:")
+        print(f"  Samples seen: {total}")
+        print(f"  Masked: {mask_stats['masked']} ({100*mask_stats['masked']/total:.1f}%)")
+        print(f"  Text masked:  {mask_stats['text_masked']} ({100*mask_stats['text_masked']/total:.1f}%)")
+        print(f"  Image masked: {mask_stats['image_masked']} ({100*mask_stats['image_masked']/total:.1f}%)")
+        print(f"  Audio masked: {mask_stats['audio_masked']} ({100*mask_stats['audio_masked']/total:.1f}%)")
 
     print("Training complete!")
     return model
@@ -556,6 +682,16 @@ if __name__ == "__main__":
     parser.add_argument("--max-samples", type=int, default=None)
     parser.add_argument("--save-every", type=int, default=10)
     parser.add_argument(
+        "--mask-prob",
+        type=float,
+        default=0.0,
+        help=(
+            "Probability of masking modalities per sample (0.0=off, 0.5=recommended). "
+            "Enables any-to-any cross-modal generation by randomly blanking 1-2 "
+            "modalities during training."
+        ),
+    )
+    parser.add_argument(
         "--device",
         type=str,
         default="cuda" if torch.cuda.is_available() else "cpu",
@@ -573,6 +709,11 @@ if __name__ == "__main__":
         max_audio_codes=args.max_audio_codes,
         max_samples=args.max_samples,
         save_every=args.save_every,
+        mask_prob=args.mask_prob,
         device=args.device,
     )
+
+
+
+
 
