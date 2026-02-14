@@ -402,8 +402,15 @@ def train(
     max_samples: Optional[int] = None,
     save_every: int = 10,
     device: str = "cpu",
+    resume: Optional[str] = None,
 ):
-    """Main training loop."""
+    """Main training loop.
+
+    Args:
+        resume: Path to a checkpoint file to resume training from. The checkpoint
+            must contain 'model_state_dict', 'optimizer_state_dict', and 'epoch'.
+            Training will continue from the saved epoch number up to ``epochs``.
+    """
 
     # --- Config ---
     config = build_config(
@@ -448,11 +455,21 @@ def train(
     tokenizer = AutoTokenizer.from_pretrained("gpt2")
     tokenizer.pad_token = tokenizer.eos_token
 
+    # --- Resume from checkpoint ---
+    start_epoch = 0
+    if resume:
+        print(f"📂 Resuming from checkpoint: {resume}")
+        ckpt = torch.load(resume, map_location=device, weights_only=False)
+        model.load_state_dict(ckpt["model_state_dict"])
+        optimizer.load_state_dict(ckpt["optimizer_state_dict"])
+        start_epoch = ckpt["epoch"]
+        print(f"  → Resuming from epoch {start_epoch}")
+
     # --- Training loop ---
     model.train()
     Path("checkpoints").mkdir(exist_ok=True)
 
-    for epoch in range(epochs):
+    for epoch in range(start_epoch, epochs):
         epoch_loss = 0.0
         epoch_text_loss = 0.0
         epoch_image_loss = 0.0
@@ -556,6 +573,12 @@ if __name__ == "__main__":
     parser.add_argument("--max-samples", type=int, default=None)
     parser.add_argument("--save-every", type=int, default=10)
     parser.add_argument(
+        "--resume",
+        type=str,
+        default=None,
+        help="Path to checkpoint to resume training from (e.g. checkpoints/epoch_50.pt)",
+    )
+    parser.add_argument(
         "--device",
         type=str,
         default="cuda" if torch.cuda.is_available() else "cpu",
@@ -574,5 +597,9 @@ if __name__ == "__main__":
         max_samples=args.max_samples,
         save_every=args.save_every,
         device=args.device,
+        resume=args.resume,
     )
+
+
+
 
